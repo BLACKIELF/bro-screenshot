@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,6 +17,21 @@ typedef enum TCLifecycleDecision {
 TCLifecycleDecision TCLifecycleDecide(bool wechatRunning,
                                       bool toolRunning,
                                       bool launchInFlight);
+
+// Match official WeChat and numbered macOS multi-instance copies (WeChat2, etc.)
+// without matching unrelated helpers or devtools.
+static inline bool TCIsWeChatBundleIdentifier(const char *bundleID) {
+    static const char prefix[] = "com.tencent.xinWeChat";
+    const size_t prefixLen = sizeof(prefix) - 1;
+    if (!bundleID || strncmp(bundleID, prefix, prefixLen) != 0) return false;
+    const char *suffix = bundleID + prefixLen;
+    if (*suffix == '\0') return true;
+    while (*suffix) {
+        if (*suffix < '0' || *suffix > '9') return false;
+        suffix++;
+    }
+    return true;
+}
 
 #ifdef __cplusplus
 }

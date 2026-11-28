@@ -11,7 +11,7 @@ for source in TCLifecyclePolicy; do
     /usr/bin/xcrun clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror -mmacosx-version-min=14.4 \
         -c "$source.c" -o "$compile_dir/$source.o"
 done
-for source in main TCWorker TCOCR TCImageAnalysis TCImageTranslation TCLifecycleAgent; do
+for source in main TCWorker TCCaptureResult TCOCR TCImageAnalysis TCImageTranslation TCLifecycleAgent; do
     /usr/bin/xcrun clang -arch arm64 -fobjc-arc -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
         -mmacosx-version-min=14.4 -c "$source.m" -o "$compile_dir/$source.o"
 done
@@ -21,7 +21,8 @@ done
     -o "$compile_dir/BroOCRHelper"
 /usr/bin/xcrun swiftc -target arm64-apple-macosx14.4 -O -warnings-as-errors -parse-as-library \
     -module-name TCTranslation -module-cache-path "$compile_dir/module-cache" \
-    -import-objc-header TCImageTranslation.h TCTranslation.swift TCImageTranslation.swift "$compile_dir/main.o" "$compile_dir/TCWorker.o" "$compile_dir/TCOCR.o" "$compile_dir/TCImageAnalysis.o" "$compile_dir/TCImageTranslation.o" "$compile_dir/TCLifecycleAgent.o" "$compile_dir/TCLifecyclePolicy.o" "$compile_dir/TCSession.o" \
+    -emit-objc-header-path "$compile_dir/TCTranslation-Swift.h" \
+    -import-objc-header TCImageTranslation.h TCTranslation.swift TCImageTranslation.swift TCScreenshotShelf.swift vendor/tendedero/*.swift "$compile_dir/main.o" "$compile_dir/TCWorker.o" "$compile_dir/TCCaptureResult.o" "$compile_dir/TCOCR.o" "$compile_dir/TCImageAnalysis.o" "$compile_dir/TCImageTranslation.o" "$compile_dir/TCLifecycleAgent.o" "$compile_dir/TCLifecyclePolicy.o" "$compile_dir/TCSession.o" \
     -framework Cocoa -framework Carbon -framework Vision -framework ServiceManagement \
     -framework ScreenCaptureKit -framework ImageIO -framework CoreText -framework UniformTypeIdentifiers -framework Translation -framework SwiftUI \
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks \

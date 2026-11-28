@@ -1,5 +1,6 @@
 #import "TCWorker.h"
 #import "TCSession.h"
+#import "TCCaptureResult.h"
 #import "TCOCR.h"
 #import "TCImageAnalysis.h"
 #import "TCImageTranslation.h"
@@ -54,7 +55,7 @@ static NSDictionary *RequiredABI(void) {
         @"JTCaptureSetting": @{@"+sharedInstance":@"@16@0:8", @"setRunAlone:":@"v20@0:8B16", @"setHighResolution:":@"v20@0:8B16", @"setPlaySound:":@"v20@0:8B16"},
         @"JTCaptureRequest": @{@"setShowSwitch:":@"v20@0:8B16", @"setNeedSelectSavePath:":@"v20@0:8B16"},
         @"JTCaptureWindowController": @{@"screenImage":@"@16@0:8", @"initWithFrame:screen:":@"@56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48"},
-        @"JTCaptureViewController": @{@"showToolbar":@"v16@0:8", @"hideToolbar":@"v16@0:8", @"selectionDidChange":@"v16@0:8", @"toolbarWindowController":@"@16@0:8", @"generateCapturedImage":@"@16@0:8", @"captureView":@"@16@0:8", @"editViewController":@"@16@0:8", @"editDidBegin:":@"v24@0:8@16"},
+        @"JTCaptureViewController": @{@"showToolbar":@"v16@0:8", @"hideToolbar":@"v16@0:8", @"selectionDidChange":@"v16@0:8", @"findToolbarPosition":@"{CGPoint=dd}16@0:8", @"toolbarWindowController":@"@16@0:8", @"generateCapturedImage":@"@16@0:8", @"captureView":@"@16@0:8", @"editViewController":@"@16@0:8", @"editDidBegin:":@"v24@0:8@16"},
         @"JTEditViewController": @{@"editView":@"@16@0:8"},
         @"JTEditView": @{@"addItem:":@"v24@0:8@16", @"itemArray":@"@16@0:8", @"itemIsBottomLevel:":@"B24@0:8@16", @"undoManager":@"@16@0:8", @"unfocus":@"v16@0:8"},
         @"JTRoundRectItem": @{@"initWithSuperView:centerPoint:size:":@"@56@0:8@16{CGPoint=dd}24{CGSize=dd}40", @"drawGraph":@"v16@0:8", @"copyWithZone:":@"@24@0:8^{_NSZone=}16", @"center":@"{CGPoint=dd}16@0:8", @"size":@"{CGSize=dd}16@0:8", @"setSize:":@"v32@0:8{CGSize=dd}16", @"updateControlPoints":@"v16@0:8", @"transformDidChange":@"v16@0:8", @"degrees":@"d16@0:8"},
@@ -154,6 +155,69 @@ static NSRect TCPinToolbarFrame(NSSize size, NSRect toolbar, NSRect selection,
     return best;
 }
 // END pure toolbar geometry.
+
+// BEGIN pure native toolbar geometry (also compiled by the offscreen QA harness).
+// Operates in global AppKit screen coordinates (matching native findToolbarPosition,
+// which adds screen.frame.origin before returning).
+static NSPoint TCNativeToolbarOrigin(NSRect selectionScreen, NSSize toolbarSize,
+                                     const NSRect *visibleScreens, const NSRect *fullScreens,
+                                     NSUInteger count) {
+    if (toolbarSize.width <= 0 || toolbarSize.height <= 0 || count == 0) {
+        return selectionScreen.origin;
+    }
+    CGFloat gaps[3] = {10.0, 4.0, 0.0};
+    // Pass 1: outside selection inside visibleFrame (clear of Dock/Menu Bar) across displays,
+    // preferring screen 0 (the capture display) first, then adjacent displays for full-screen.
+    // Pass 2: outside selection inside full screen.frame (still zero overlap with selection).
+    for (int pass = 0; pass < 2; pass++) {
+        const NSRect *boundsList = pass == 0 ? visibleScreens : fullScreens;
+        for (NSUInteger si = 0; si < count; si++) {
+            NSRect bounds = boundsList[si];
+            if (bounds.size.width < toolbarSize.width || bounds.size.height < toolbarSize.height) continue;
+            CGFloat minX = NSMinX(bounds), maxX = NSMaxX(bounds) - toolbarSize.width;
+            CGFloat minY = NSMinY(bounds), maxY = NSMaxY(bounds) - toolbarSize.height;
+            CGFloat alignX = MIN(MAX(NSMaxX(selectionScreen) - toolbarSize.width, minX), maxX);
+            CGFloat alignY = MIN(MAX(NSMinY(selectionScreen), minY), maxY);
+            for (int gi = 0; gi < 3; gi++) {
+                CGFloat gap = gaps[gi];
+                NSRect candidates[4] = {
+                    NSMakeRect(alignX, NSMinY(selectionScreen) - toolbarSize.height - gap, toolbarSize.width, toolbarSize.height),
+                    NSMakeRect(alignX, NSMaxY(selectionScreen) + gap, toolbarSize.width, toolbarSize.height),
+                    NSMakeRect(NSMaxX(selectionScreen) + gap, alignY, toolbarSize.width, toolbarSize.height),
+                    NSMakeRect(NSMinX(selectionScreen) - toolbarSize.width - gap, alignY, toolbarSize.width, toolbarSize.height),
+                };
+                for (int k = 0; k < 4; k++) {
+                    NSRect c = candidates[k];
+                    if (NSContainsRect(bounds, c) && TCPinOverlap(c, selectionScreen) == 0) {
+                        return c.origin;
+                    }
+                }
+            }
+            // If this is another display (si > 0) and completely outside selection,
+            // pick the edge closest to the selection on that display.
+            if (si > 0) {
+                NSRect c = NSMakeRect(alignX, alignY, toolbarSize.width, toolbarSize.height);
+                if (NSContainsRect(bounds, c) && TCPinOverlap(c, selectionScreen) == 0) {
+                    return c.origin;
+                }
+            }
+        }
+    }
+    // Single-display 100% full-screen selection: no free pixel exists on any display.
+    // Keep the native editing toolbar reachable inside visibleFrame (above Dock).
+    // Exported pixels still exclude this separate window because generateCapturedImage
+    // renders only the capture/edit view hierarchy.
+    NSRect usable = visibleScreens[0];
+    if (usable.size.width < toolbarSize.width || usable.size.height < toolbarSize.height) {
+        usable = fullScreens[0];
+    }
+    CGFloat minX = NSMinX(usable), maxX = MAX(minX, NSMaxX(usable) - toolbarSize.width);
+    CGFloat minY = NSMinY(usable), maxY = MAX(minY, NSMaxY(usable) - toolbarSize.height);
+    CGFloat x = MIN(MAX(NSMaxX(selectionScreen) - toolbarSize.width - 10.0, minX), maxX);
+    CGFloat y = MIN(MAX(minY + 10.0, minY), maxY);
+    return NSMakePoint(x, y);
+}
+// END pure native toolbar geometry.
 
 // A rectangular native edit item retains only its pixelated crop. Native
 // controls, move/resize, hit testing and undo keep using the existing editor.
@@ -297,6 +361,7 @@ static void (*nativeLongDone)(id, SEL, id);
 static void (*nativeShowToolbar)(id, SEL);
 static void (*nativeHideToolbar)(id, SEL);
 static void (*nativeSelectionDidChange)(id, SEL);
+static NSPoint (*nativeFindToolbarPosition)(id, SEL);
 static void ShowToolbarHook(id receiver, SEL sel) {
     nativeShowToolbar(receiver, sel);
     [worker showPinToolbarForController:receiver];
@@ -308,6 +373,35 @@ static void HideToolbarHook(id receiver, SEL sel) {
 static void SelectionDidChangeHook(id receiver, SEL sel) {
     nativeSelectionDidChange(receiver, sel);
     [worker updatePinToolbarForController:receiver];
+}
+static NSPoint FindToolbarPositionHook(id receiver, SEL sel) {
+    NSView *capture = [receiver captureView];
+    NSWindowController *toolbarController = [receiver toolbarWindowController];
+    NSWindow *toolbarWindow = [toolbarController isKindOfClass:NSWindowController.class] ? toolbarController.window : nil;
+    NSWindow *owner = capture.window ?: [(NSViewController *)receiver view].window;
+    if (!capture || !toolbarWindow || !owner) {
+        return nativeFindToolbarPosition(receiver, sel);
+    }
+    NSRect selected = [(id)capture selectedRect];
+    if (NSIsEmptyRect(selected)) {
+        return nativeFindToolbarPosition(receiver, sel);
+    }
+    NSRect selectedScreen = [owner convertRectToScreen:[capture convertRect:selected toView:nil]];
+    NSMutableArray<NSScreen *> *screens = [NSScreen.screens mutableCopy];
+    NSScreen *preferred = owner.screen ?: NSScreen.mainScreen;
+    if (preferred) {
+        if ([screens containsObject:preferred]) [screens removeObject:preferred];
+        [screens insertObject:preferred atIndex:0];
+    }
+    NSUInteger count = screens.count;
+    if (!count) return nativeFindToolbarPosition(receiver, sel);
+    NSRect visibleScreens[count];
+    NSRect fullScreens[count];
+    for (NSUInteger i = 0; i < count; i++) {
+        visibleScreens[i] = screens[i].visibleFrame;
+        fullScreens[i] = screens[i].frame;
+    }
+    return TCNativeToolbarOrigin(selectedScreen, toolbarWindow.frame.size, visibleScreens, fullScreens, count);
 }
 static id ScreenImageHook(id receiver, SEL sel, NSScreen *screen) {
     NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
@@ -393,6 +487,7 @@ static void UncaughtException(NSException *exception) {
 }
 - (void)end:(int)code {
     self.terminal = YES;
+    if (!TCCaptureExitHasImage(code)) TCDiscardCaptureResult(getpid());
     [self cancelMosaic:nil];
     TCDismissImageTranslation();
     HideAllWindows();
@@ -405,7 +500,11 @@ static void UncaughtException(NSException *exception) {
     for (NSString *mode in @[NSRunLoopCommonModes, NSModalPanelRunLoopMode, NSEventTrackingRunLoopMode])
         [NSRunLoop.mainRunLoop addTimer:self.pulseTimer forMode:mode];
     self.localKeys = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
-        if (event.keyCode == 53) { [worker end:10]; return nil; }
+        if (event.keyCode == 53) {
+            if (worker.translationController) return event; // Let inline translation Esc return to editor.
+            if (worker.mosaicController) { [worker cancelMosaic:nil]; return nil; }
+            [worker end:10]; return nil;
+        }
         return event;
     }];
     // No permission prompt from worker. The visible parent owns the normal request UI.
@@ -419,10 +518,12 @@ static void UncaughtException(NSException *exception) {
     nativeShowToolbar = (void *)method_getImplementation(class_getInstanceMethod(NSClassFromString(@"JTCaptureViewController"), NSSelectorFromString(@"showToolbar")));
     nativeHideToolbar = (void *)method_getImplementation(class_getInstanceMethod(NSClassFromString(@"JTCaptureViewController"), NSSelectorFromString(@"hideToolbar")));
     nativeSelectionDidChange = (void *)method_getImplementation(class_getInstanceMethod(NSClassFromString(@"JTCaptureViewController"), NSSelectorFromString(@"selectionDidChange")));
+    nativeFindToolbarPosition = (void *)method_getImplementation(class_getInstanceMethod(NSClassFromString(@"JTCaptureViewController"), NSSelectorFromString(@"findToolbarPosition")));
     self.pinToolbarPanels = [NSMapTable weakToStrongObjectsMapTable];
     Replace(@"JTCaptureViewController", @"showToolbar", (IMP)ShowToolbarHook);
     Replace(@"JTCaptureViewController", @"hideToolbar", (IMP)HideToolbarHook);
     Replace(@"JTCaptureViewController", @"selectionDidChange", (IMP)SelectionDidChangeHook);
+    Replace(@"JTCaptureViewController", @"findToolbarPosition", (IMP)FindToolbarPositionHook);
     Replace(@"JTCaptureManager", @"captureDidCancel", (IMP)CancelHook);
     Replace(@"JTCaptureManager", @"captureDidFinishWithImage:needSave:isHighResolution:", (IMP)FinishHook);
     Replace(@"JTCaptureManager", @"prepareToOCRWithImage:isHighResolution:", (IMP)OCRHook);
@@ -618,10 +719,7 @@ static void UncaughtException(NSException *exception) {
             NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!png.length) { [worker end:24]; return; }
-                // Private result channel: pin never writes the user's general clipboard.
-                NSPasteboard *board = [NSPasteboard pasteboardWithName:[NSString stringWithFormat:@"local.yichen.TencentCapture.pin-%d", getpid()]];
-                [board clearContents];
-                BOOL ok = [board setData:png forType:@"local.yichen.TencentCapture.pin-png"];
+                BOOL ok = TCPublishCaptureResult(png, TC_WORKER_EXIT_PIN_SUCCESS);
                 [worker end:ok ? TC_WORKER_EXIT_PIN_SUCCESS : TC_WORKER_EXIT_ENCODING_FAILURE];
             });
         }
@@ -799,7 +897,9 @@ static void UncaughtException(NSException *exception) {
                 [item setData:png forType:@"local.yichen.TencentCapture.captured-png"];
                 NSPasteboard *board = NSPasteboard.generalPasteboard;
                 [board clearContents]; BOOL ok = [board writeObjects:@[item]];
-                [worker end:ok ? 0 : 24];
+                if (ok && !TCPublishCaptureResult(png, TC_WORKER_EXIT_SUCCESS))
+                    NSLog(@"capture_result_publish_failed action=copy");
+                [worker end:ok ? TC_WORKER_EXIT_SUCCESS : TC_WORKER_EXIT_ENCODING_FAILURE];
             });
         }
     });
@@ -808,7 +908,10 @@ static void UncaughtException(NSException *exception) {
     [self setPhaseValue:'S'];
     NSSavePanel *panel = [NSSavePanel savePanel];
     panel.allowedContentTypes = @[UTTypePNG];
-    panel.nameFieldStringValue = @"截图.png";
+    NSDateFormatter *date = [NSDateFormatter new];
+    date.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    date.dateFormat = @"yyyyMMdd-HHmmss";
+    panel.nameFieldStringValue = [NSString stringWithFormat:@"bro截图-%@.png", [date stringFromDate:NSDate.date]];
     [NSApp activateIgnoringOtherApps:YES];
     [panel beginWithCompletionHandler:^(NSModalResponse result) {
         if (result != NSModalResponseOK) { [worker end:11]; return; }
@@ -818,7 +921,9 @@ static void UncaughtException(NSException *exception) {
             NSError *error = nil; BOOL ok = [png writeToURL:url options:NSDataWritingAtomic error:&error];
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!ok) NSLog(@"save_failed=%@", error);
-                [worker end:ok ? 1 : 28];
+                if (ok && !TCPublishCaptureResult(png, TC_WORKER_EXIT_SAVE_SUCCESS))
+                    NSLog(@"capture_result_publish_failed action=save");
+                [worker end:ok ? TC_WORKER_EXIT_SAVE_SUCCESS : TC_WORKER_EXIT_SAVE_FAILURE];
             });
         });
     }];
@@ -849,6 +954,9 @@ static void UncaughtException(NSException *exception) {
 int TCRunCaptureWorker(void) {
     // Guard starts before loading AppKit/engine or making any windows.
     if (TCWorkerGuardStart() != 0) return 30;
+    // Do this in the worker, before it can publish. Parent spawn events are
+    // delivered asynchronously and must not erase a fast worker's new result.
+    TCDiscardCaptureResult(getpid());
     NSSetUncaughtExceptionHandler(UncaughtException);
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];

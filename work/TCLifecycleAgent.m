@@ -8,8 +8,11 @@ static NSString *const TCLifecycleAppPath = @"/Applications/bro截图.app";
 static NSString *const TCLifecycleBundleID = @"local.yichen.TencentCapture";
 static NSString *const TCLifecycleAgentPlistName = @"local.yichen.TencentCapture.Lifecycle.plist";
 static NSString *const TCLifecycleErrorDomain = @"local.yichen.TencentCapture.LifecycleAgent";
-static NSString *const TCWeChatBundleID = @"com.tencent.xinWeChat";
 static NSString *const TCLifecycleUserDisabledKey = @"TCLifecycleAgentUserDisabled";
+
+static BOOL TCApplicationIsWeChat(NSRunningApplication *application) {
+    return application && TCIsWeChatBundleIdentifier(application.bundleIdentifier.UTF8String);
+}
 
 static NSURL *TCStandardAppURL(void) {
     return [[NSURL fileURLWithPath:TCLifecycleAppPath isDirectory:YES] URLByStandardizingPath];
@@ -147,7 +150,7 @@ BOOL TCSetLifecycleAgentEnabled(BOOL enabled, NSError **error) {
 - (void)applicationLifecycleChanged:(NSNotification *)notification {
     NSRunningApplication *application = notification.userInfo[NSWorkspaceApplicationKey];
     if (!application || application.processIdentifier == getpid()) return;
-    BOOL isWeChat = [application.bundleIdentifier isEqualToString:TCWeChatBundleID];
+    BOOL isWeChat = TCApplicationIsWeChat(application);
     if (!isWeChat && ![self isStandardToolApplication:application]) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (isWeChat) {
@@ -182,8 +185,8 @@ BOOL TCSetLifecycleAgentEnabled(BOOL enabled, NSError **error) {
 
     for (NSRunningApplication *application in applications) {
         if (application.isTerminated) continue;
-        // WeChat detection is deliberately limited to its bundle identifier.
-        if ([application.bundleIdentifier isEqualToString:TCWeChatBundleID]) wechatRunning = YES;
+        // Match official WeChat and numbered dual-open WeChat copies (WeChat2, etc.).
+        if (TCApplicationIsWeChat(application)) wechatRunning = YES;
 
         // The LaunchAgent shares the app bundle; never count or terminate itself as the UI app.
         if (application.processIdentifier == ownPID || ![self isStandardToolApplication:application]) continue;
@@ -245,7 +248,7 @@ BOOL TCSetLifecycleAgentEnabled(BOOL enabled, NSError **error) {
 
                 BOOL wechatStartedDuringLaunch = self.launchingWeChatPIDs.count > 0;
                 for (NSRunningApplication *current in NSWorkspace.sharedWorkspace.runningApplications) {
-                    if (!current.isTerminated && [current.bundleIdentifier isEqualToString:TCWeChatBundleID]) {
+                    if (!current.isTerminated && TCApplicationIsWeChat(current)) {
                         wechatStartedDuringLaunch = YES;
                         break;
                     }

@@ -2,14 +2,23 @@
 #import <Carbon/Carbon.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #import "TCWorker.h"
 #import "TCSession.h"
 #import "TCHotkeyGate.h"
 #import "TCTranslation.h"
 #import "TCLifecycleAgent.h"
 #import "TCPinGeometry.h"
+#import "TCCaptureResult.h"
+#import "TCScreenshotShelf.h"
+#import "TCOCR.h"
+#import "TCImageTranslation.h"
 
 static NSString *const AppName = @"bro截图";
+static NSSavePanel *activeImageSavePanel;
 
 static BOOL CopyPNG(NSData *png) {
     NSImage *image = png.length ? [[NSImage alloc] initWithData:png] : nil;
@@ -21,9 +30,11 @@ static BOOL CopyPNG(NSData *png) {
     [NSPasteboard.generalPasteboard clearContents];
     return [NSPasteboard.generalPasteboard writeObjects:@[item]];
 }
-static void SavePNG(NSData *png) {
+static void SavePNGWithCompletion(NSData *png, void (^completion)(BOOL)) {
     if (!png.length) return;
+    if (activeImageSavePanel) { NSBeep(); if (completion) completion(NO); return; }
     NSSavePanel *panel = [NSSavePanel savePanel];
+    activeImageSavePanel = panel;
     panel.allowedContentTypes = @[UTTypePNG];
     NSDateFormatter *date = [NSDateFormatter new];
     date.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
@@ -31,15 +42,22 @@ static void SavePNG(NSData *png) {
     panel.nameFieldStringValue = [NSString stringWithFormat:@"bro截图-%@.png", [date stringFromDate:NSDate.date]];
     [NSApp activateIgnoringOtherApps:YES];
     [panel beginWithCompletionHandler:^(NSModalResponse response) {
-        if (response != NSModalResponseOK) return;
+        if (response != NSModalResponseOK) {
+            if (activeImageSavePanel == panel) activeImageSavePanel = nil;
+            if (completion) completion(NO); return;
+        }
         NSError *error = nil;
-        if (![png writeToURL:panel.URL options:NSDataWritingAtomic error:&error]) {
+        BOOL saved = [png writeToURL:panel.URL options:NSDataWritingAtomic error:&error];
+        if (!saved) {
             NSAlert *alert = [NSAlert new]; alert.messageText = @"图片保存未完成";
             alert.informativeText = error.localizedDescription ?: @"请重新选择保存位置。";
             [alert runModal];
         }
+        if (activeImageSavePanel == panel) activeImageSavePanel = nil;
+        if (completion) completion(saved);
     }];
 }
+static void SavePNG(NSData *png) { SavePNGWithCompletion(png, nil); }
 
 @interface TCPinnedPanel : NSPanel
 @end
@@ -116,6 +134,9 @@ static void SavePNG(NSData *png) {
 @property NSData *redactedPNG;
 @property NSPanel *redactionPreviewPanel;
 @property NSData *lastScreenshotPNG;
+@property TCScreenshotShelf *screenshotShelf;
+@property NSUUID *shelfOperation;
+@property NSPanel *shelfTranslationOwner;
 @property NSMutableArray<NSWindow *> *pinnedScreenshotWindows;
 @property NSRunningApplication *previousApp;
 @property EventHotKeyRef hotkey;
@@ -137,9 +158,16 @@ static void SavePNG(NSData *png) {
 - (void)showRedactionPreview:(NSData *)png count:(NSUInteger)count;
 - (void)stopForWeChat:(id)sender;
 - (void)terminateForWeChat:(id)sender;
+- (void)workspaceApplicationLaunched:(NSNotification *)notification;
+- (void)workspaceApplicationTerminated:(NSNotification *)notification;
+- (void)ensureEscapeHotkey:(BOOL)enabled;
+- (void)shelfTranslationDone:(NSData *)png action:(int32_t)action;
 @end
 static CaptureApp *appDelegate; // strong for the entire parent lifetime
-static NSString *const CapturedPNGBoardType = @"local.yichen.TencentCapture.captured-png";
+static void ShelfTranslationDone(const uint8_t *bytes, size_t length, int32_t action) {
+    NSData *png = bytes && length ? [NSData dataWithBytes:bytes length:length] : nil;
+    [appDelegate shelfTranslationDone:png action:action];
+}
 static void SessionEvent(const char *event, int value, void *context) {
     NSString *name = [NSString stringWithUTF8String:event];
     NSLog(@"session_%@=%d", name, value);
@@ -206,6 +234,12 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     // Parent never loads JietuFramework and never creates a capture window.
+    NSImage *appIcon = [NSImage imageNamed:@"AppIcon"];
+    if (!appIcon) {
+        NSString *iconPath = [NSBundle.mainBundle pathForResource:@"AppIcon" ofType:@"icns"];
+        if (iconPath) appIcon = [[NSImage alloc] initWithContentsOfFile:iconPath];
+    }
+    if (appIcon) NSApp.applicationIconImage = appIcon;
     _session = TCSessionCreate(NSBundle.mainBundle.executablePath.fileSystemRepresentation, NULL, SessionEvent, NULL);
     self.pinnedScreenshotWindows = [NSMutableArray array];
     self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
@@ -223,6 +257,8 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
     self.pinScreenshotItem = [menu addItemWithTitle:@"将上次截图置顶到桌面" action:@selector(pinLastScreenshot:) keyEquivalent:@""];
     self.pinScreenshotItem.target = self;
     self.pinScreenshotItem.enabled = NO;
+    NSMenuItem *shelf = [menu addItemWithTitle:@"显示 / 隐藏截图收纳条  ⌃⌥T" action:@selector(toggleScreenshotShelf:) keyEquivalent:@""];
+    shelf.target = self;
     self.lifecycleItem = [menu addItemWithTitle:@"微信联动设置…" action:@selector(toggleLifecycleAgent:) keyEquivalent:@""];
     self.lifecycleItem.target = self;
     self.lifecycleItem.state = TCLifecycleAgentEnabled() ? NSControlStateValueOn : NSControlStateValueOff;
@@ -243,20 +279,50 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
     self.lifecycleGuardTimer = [NSTimer timerWithTimeInterval:0.5 target:self selector:@selector(stopForWeChat:) userInfo:nil repeats:YES];
     for (NSString *mode in @[NSRunLoopCommonModes, NSModalPanelRunLoopMode, NSEventTrackingRunLoopMode])
         [NSRunLoop.mainRunLoop addTimer:self.lifecycleGuardTimer forMode:mode];
+    NSNotificationCenter *workspaceCenter = NSWorkspace.sharedWorkspace.notificationCenter;
+    [workspaceCenter addObserver:self selector:@selector(workspaceApplicationLaunched:)
+                            name:NSWorkspaceWillLaunchApplicationNotification object:nil];
+    [workspaceCenter addObserver:self selector:@selector(workspaceApplicationLaunched:)
+                            name:NSWorkspaceDidLaunchApplicationNotification object:nil];
+    [workspaceCenter addObserver:self selector:@selector(workspaceApplicationTerminated:)
+                            name:NSWorkspaceDidTerminateApplicationNotification object:nil];
     [self stopForWeChat:nil];
     if (self.lifecycleTerminationRequested) return;
+    self.screenshotShelf = [TCScreenshotShelf new];
+    __weak CaptureApp *weakSelf = self;
+    self.screenshotShelf.actionHandler = ^(NSString *action, NSData *png) { [weakSelf performShelfAction:action png:png]; };
+    self.screenshotShelf.statusHandler = ^(NSString *message) { [weakSelf setStatus:message]; };
+    self.lastScreenshotPNG = self.screenshotShelf.latestPNG;
+    self.pinScreenshotItem.enabled = self.lastScreenshotPNG.length > 0;
     EventTypeSpec types[] = {{kEventClassKeyboard, kEventHotKeyPressed}, {kEventClassKeyboard, kEventHotKeyReleased}};
     OSStatus result = InstallEventHandler(GetApplicationEventTarget(), HotkeyHandler, 2, types, NULL, &_eventHandler);
     if (result == noErr && _session) [self registerShortcut:nil];
     else { self.captureItem.enabled = _session != NULL; [self setStatus:@"初始化失败 · 请退出后重试"]; }
 }
+- (void)workspaceApplicationLaunched:(NSNotification *)notification {
+    NSRunningApplication *application = notification.userInfo[NSWorkspaceApplicationKey];
+    if (application && TCIsWeChatBundleIdentifier(application.bundleIdentifier.UTF8String)) {
+        [self stopForWeChat:nil];
+    }
+}
+- (void)workspaceApplicationTerminated:(NSNotification *)notification {
+    if (self.shuttingDown || self.lifecycleTerminationRequested || self.registrationOK || !self.eventHandler) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.shuttingDown && !self.lifecycleTerminationRequested && !self.registrationOK) {
+            [self registerShortcut:nil];
+        }
+    });
+}
 - (void)stopForWeChat:(id)sender {
     if (self.shuttingDown || self.lifecycleTerminationRequested || !TCLifecycleAgentEnabled()) return;
     BOOL running = NO;
-    for (NSRunningApplication *application in [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.tencent.xinWeChat"])
-        if (!application.terminated) { running = YES; break; }
+    for (NSRunningApplication *application in NSWorkspace.sharedWorkspace.runningApplications)
+        if (!application.terminated && TCIsWeChatBundleIdentifier(application.bundleIdentifier.UTF8String)) { running = YES; break; }
     if (!running) return;
     self.lifecycleTerminationRequested = YES;
+    // Release global hotkeys immediately so launching WeChat never loses ⌘⌃A.
+    if (self.escapeKey) { UnregisterEventHotKey(self.escapeKey); self.escapeKey = NULL; }
+    if (self.hotkey) { UnregisterEventHotKey(self.hotkey); self.hotkey = NULL; self.registrationOK = NO; }
     NSLog(@"lifecycle_ui_exit wechat_running=1 modal=%d", NSApp.modalWindow != nil);
     NSWindow *modal = NSApp.modalWindow;
     if (modal) { [NSApp abortModal]; [modal orderOut:nil]; }
@@ -266,6 +332,20 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
 }
 - (void)terminateForWeChat:(id)sender {
     [NSApp terminate:nil];
+}
+- (void)ensureEscapeHotkey:(BOOL)enabled {
+    if (!self.eventHandler) return;
+    if (!enabled) {
+        if (self.escapeKey) { UnregisterEventHotKey(self.escapeKey); self.escapeKey = NULL; }
+        _escapeDown = false;
+        return;
+    }
+    if (self.escapeKey) return;
+    OSStatus escapeStatus = RegisterEventHotKey(kVK_Escape, 0, (EventHotKeyID){'TCAP', 2}, GetApplicationEventTarget(), kEventHotKeyExclusive, &_escapeKey);
+    if (escapeStatus != noErr) {
+        NSLog(@"escape_registration_failed=%d local_escape_only=1", (int)escapeStatus);
+        [self setStatus:@"截图启动中 · 全局 Esc 不可用，可再按 ⌘⌃A 退出"];
+    }
 }
 - (void)registerShortcut:(id)sender {
     if (self.hotkey || !self.eventHandler) return;
@@ -286,17 +366,22 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
     if (self.sessionPending || TCSessionIsActive(_session)) {
         TCSessionCancel(_session); [self setStatus:@"正在结束本次截图…"]; return;
     }
+    if (activeImageSavePanel || self.screenshotShelf.interactionBusy) {
+        [self setStatus:@"请先完成或取消图片保存 / 标注 / 拖拽，再开始截图"];
+        return;
+    }
     if (!CGPreflightScreenCaptureAccess()) { [self showHelp:nil]; return; }
+    [self dismissShelfTools];
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (front.processIdentifier != getpid()) self.previousApp = front;
     self.sessionPending = YES;
+    self.screenshotShelf.captureActive = YES;
     int result = TCSessionStart(_session);
-    if (result != 0) { self.sessionPending = NO; [self setStatus:[NSString stringWithFormat:@"截图工作进程启动失败（%d）", result]]; return; }
+    if (result != 0) { self.sessionPending = NO; self.screenshotShelf.captureActive = NO; [self setStatus:[NSString stringWithFormat:@"截图工作进程启动失败（%d）", result]]; return; }
     self.captureItem.title = @"取消本次截图  ⌘⌃A / Esc";
     [self setStatus:@"正在采集屏幕… 再按 ⌘⌃A 可取消"];
     // Parent owns an emergency Esc binding independent of the editor's main thread.
-    OSStatus escapeStatus = RegisterEventHotKey(kVK_Escape, 0, (EventHotKeyID){'TCAP', 2}, GetApplicationEventTarget(), kEventHotKeyExclusive, &_escapeKey);
-    if (escapeStatus != noErr) { NSLog(@"escape_registration_failed=%d local_escape_only=1", (int)escapeStatus); [self setStatus:@"截图启动中 · 全局 Esc 不可用，可再按 ⌘⌃A 退出"]; }
+    [self ensureEscapeHotkey:YES];
 }
 - (void)receivedSessionEvent:(NSString *)event value:(int)value {
     if (self.shuttingDown) return;
@@ -305,6 +390,12 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
     } else if ([event isEqualToString:@"state"]) {
         NSDictionary *names = @{@('P'):@"正在采集屏幕…", @('E'):@"正在截图 · Esc 或再次 ⌘⌃A 取消", @('L'):@"原生长截图中 · Esc 或再次 ⌘⌃A 取消", @('S'):@"等待保存位置 · 取消不会改动剪贴板", @('O'):@"正在本机识别文字…", @('A'):@"正在本机分析选区…", @('M'):@"正在截图中添加 AI 马赛克…", @('T'):@"正在准备截图原位翻译…", @('F'):@"正在处理截图…"};
         NSString *name = names[@(value)]; if (name) [self setStatus:name];
+        if (value == 'T' || value == 'M' || value == 'S') {
+            // Let local Esc return from inline translation / cancel mosaic / close Save panel.
+            [self ensureEscapeHotkey:NO];
+        } else if (self.sessionPending && (value == 'E' || value == 'L' || value == 'P')) {
+            [self ensureEscapeHotkey:YES];
+        }
         if ((value == 'E' || value == 'T' || value == 'M') && self.recognitionProgressPanel) {
             [self.recognitionProgressPanel close]; self.recognitionProgressPanel = nil;
         }
@@ -315,6 +406,7 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
     } else if ([event isEqualToString:@"exit"]) {
         BOOL wasRecognizing = self.recognitionProgressPanel != nil;
         self.sessionPending = NO;
+        self.screenshotShelf.captureActive = self.shelfOperation != nil || self.shelfTranslationOwner != nil;
         [self.recognitionProgressPanel close];
         self.recognitionProgressPanel = nil;
         if (self.escapeKey) { UnregisterEventHotKey(self.escapeKey); self.escapeKey = NULL; }
@@ -329,16 +421,18 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
         NSRunningApplication *previous = self.previousApp; self.previousApp = nil;
         int workerPID = self.activeWorkerPID;
         self.activeWorkerPID = 0;
-        if (value == TC_WORKER_EXIT_SUCCESS) {
-            self.lastScreenshotPNG = [NSPasteboard.generalPasteboard dataForType:CapturedPNGBoardType];
-            self.pinScreenshotItem.enabled = self.lastScreenshotPNG.length > 0;
-        } else if (value == TC_WORKER_EXIT_PIN_SUCCESS) {
-            NSPasteboard *board = workerPID > 0 ? [NSPasteboard pasteboardWithName:[NSString stringWithFormat:@"local.yichen.TencentCapture.pin-%d", workerPID]] : nil;
-            NSData *png = [board dataForType:@"local.yichen.TencentCapture.pin-png"];
-            [board releaseGlobally];
-            if (png.length && [[NSImage alloc] initWithData:png]) {
-                self.lastScreenshotPNG = png;
-                self.pinScreenshotItem.enabled = YES;
+        // Consume the worker's own final pixels. A concurrent clipboard change
+        // cannot replace them, and save/pin now follow the same completion path.
+        NSData *completedPNG = TCConsumeCaptureResult(workerPID, value);
+        if (TCCaptureExitHasImage(value)) {
+            if (completedPNG.length) {
+                [self rememberScreenshot:completedPNG];
+            } else {
+                [self setStatus:[message stringByAppendingString:@" · 收纳图片未能读取"]];
+            }
+        }
+        if (value == TC_WORKER_EXIT_PIN_SUCCESS) {
+            if (completedPNG.length) {
                 [self pinLastScreenshot:nil];
                 return;
             } else {
@@ -382,12 +476,96 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
         if (previous && !previous.terminated && (!front || [front.bundleIdentifier isEqualToString:NSBundle.mainBundle.bundleIdentifier])) [previous activateWithOptions:0];
     }
 }
+- (void)rememberScreenshot:(NSData *)png {
+    self.lastScreenshotPNG = png;
+    self.pinScreenshotItem.enabled = png.length > 0;
+    NSError *error = nil;
+    if (![self.screenshotShelf addPNG:png error:&error])
+        [self setStatus:[NSString stringWithFormat:@"截图已完成，收纳未完成：%@", error.localizedDescription ?: @"请重试"]];
+}
+- (void)toggleScreenshotShelf:(id)sender { [self.screenshotShelf toggle]; }
+- (void)dismissShelfTools {
+    self.shelfOperation = nil;
+    TCDismissImageTranslation();
+    NSPanel *owner = self.shelfTranslationOwner;
+    self.shelfTranslationOwner = nil;
+    [owner close];
+    self.screenshotShelf.captureActive = self.sessionPending;
+}
+- (void)performShelfAction:(NSString *)action png:(NSData *)png {
+    if (self.shuttingDown || self.sessionPending || activeImageSavePanel || !png.length) return;
+    if ([action isEqualToString:@"pin"]) {
+        self.lastScreenshotPNG = png; self.pinScreenshotItem.enabled = YES;
+        [self pinLastScreenshot:nil];
+    } else if ([action isEqualToString:@"save"]) {
+        self.screenshotShelf.captureActive = YES;
+        SavePNGWithCompletion(png, ^(BOOL saved) {
+            if (self.shuttingDown) return;
+            self.screenshotShelf.captureActive = self.sessionPending || self.shelfOperation != nil || self.shelfTranslationOwner != nil;
+            if (saved) [self setStatus:@"收纳截图已另存为 PNG"];
+        });
+    } else if ([action isEqualToString:@"ocr"]) {
+        [self dismissShelfTools];
+        NSUUID *operation = NSUUID.UUID; self.shelfOperation = operation;
+        self.screenshotShelf.captureActive = YES;
+        [self setStatus:@"正在识别收纳截图中的文字…"];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            NSString *text = TCRecognizeImageText(png, &error);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.shuttingDown || ![self.shelfOperation isEqual:operation]) return;
+                self.shelfOperation = nil; self.screenshotShelf.captureActive = self.sessionPending;
+                if (text.length) {
+                    self.recognizedText = text; self.recognizedTitle = @"收纳截图 · 提取文字与翻译";
+                    self.textItem.enabled = YES;
+                    [self setStatus:@"文字已提取 · 可在结果窗口翻译"];
+                    [self showRecognizedText:nil];
+                } else [self showMessage:@"未能提取文字" detail:error.localizedDescription ?: @"这张截图中未识别到文字。"];
+            });
+        });
+    } else if ([action isEqualToString:@"translate"]) {
+        [self dismissShelfTools];
+        NSImage *image = [[NSImage alloc] initWithData:png];
+        NSScreen *screen = NSScreen.mainScreen;
+        if (!image || !screen || image.size.width <= 0 || image.size.height <= 0) return;
+        NSRect visible = screen.visibleFrame;
+        CGFloat scale = MIN(1.0, MIN(visible.size.width * .70 / image.size.width, visible.size.height * .55 / image.size.height));
+        NSRect frame = NSMakeRect(NSMidX(visible) - image.size.width * scale / 2,
+            NSMidY(visible) - image.size.height * scale / 2, image.size.width * scale, image.size.height * scale);
+        NSPanel *owner = [[NSPanel alloc] initWithContentRect:frame
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        owner.title = @"bro截图 · 收纳原图"; owner.releasedWhenClosed = NO; owner.hidesOnDeactivate = NO;
+        owner.identifier = @"BroShelfTranslation";
+        owner.delegate = self;
+        NSImageView *view = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+        view.image = image; view.imageScaling = NSImageScaleProportionallyUpOrDown; owner.contentView = view;
+        self.shelfTranslationOwner = owner; self.screenshotShelf.captureActive = YES;
+        [owner orderFront:nil];
+        TCShowImageTranslation((__bridge const void *)png, NULL, (__bridge const void *)owner,
+            frame.origin.x, frame.origin.y, frame.size.width, frame.size.height, ShelfTranslationDone);
+    }
+}
+- (void)shelfTranslationDone:(NSData *)png action:(int32_t)action {
+    [self dismissShelfTools];
+    if (self.shuttingDown || !png.length || action == 0) return;
+    if (action == 1) {
+        if (CopyPNG(png)) { [self setStatus:@"译图已复制"]; [self rememberScreenshot:png]; }
+        else [self setStatus:@"译图复制未完成"];
+    } else if (action == 2) {
+        self.screenshotShelf.captureActive = YES;
+        SavePNGWithCompletion(png, ^(BOOL saved) {
+            if (self.shuttingDown) return;
+            self.screenshotShelf.captureActive = self.sessionPending;
+            if (saved) { [self setStatus:@"译图已保存"]; [self rememberScreenshot:png]; }
+        });
+    }
+}
 - (void)pinLastScreenshot:(id)sender {
     NSImage *image = self.lastScreenshotPNG.length ? [[NSImage alloc] initWithData:self.lastScreenshotPNG] : nil;
     NSScreen *screen = NSScreen.mainScreen;
     if (!image || !screen || image.size.width <= 0 || image.size.height <= 0) {
         self.pinScreenshotItem.enabled = NO;
-        [self showMessage:@"无法置顶截图" detail:@"请先完成一次截图并复制图片。"];
+        [self showMessage:@"无法置顶截图" detail:@"请先完成一次截图，或从收纳条选择图片。"];
         return;
     }
 
@@ -477,6 +655,11 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
 - (void)closeRedaction:(id)sender { [self.redactionPreviewPanel close]; }
 - (void)windowWillClose:(NSNotification *)notification {
     if (notification.object == self.redactionPreviewPanel) { self.redactionPreviewPanel = nil; self.redactedPNG = nil; }
+    if (notification.object == self.shelfTranslationOwner) {
+        self.shelfTranslationOwner = nil;
+        TCDismissImageTranslation();
+        self.screenshotShelf.captureActive = self.sessionPending;
+    }
 }
 - (void)showHelp:(id)sender {
     if (self.showingHelp) return;
@@ -485,8 +668,9 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
     NSAlert *alert = [NSAlert new];
     BOOL hasScreenPermission = CGPreflightScreenCaptureAccess();
     NSLog(@"screen_permission_preflight=%d", hasScreenPermission);
-    alert.messageText = @"bro截图 · 1.0（1003v1）";
+    alert.messageText = @"bro截图 · 1.0（1128v1）";
     alert.informativeText = [NSString stringWithFormat:@"录屏权限：%@。\n微信联动：%@。\n\n固定快捷键：Command + Control + A。\n再次按下或 Esc 可取消本次截图。快捷键注册失败时会明确提示。\n\n框选后点“翻译”，译文会显示在截图的原文字位置，可切换语言、查看原图、复制或保存译图（macOS 15+）。\n保留原生标注和提取文字；首次翻译语言包下载由系统确认。\n\n录屏权限需由 macOS 正常授予。", hasScreenPermission ? @"已获得" : @"未获得", TCLifecycleAgentStatus()];
+    alert.informativeText = [alert.informativeText stringByAppendingString:@"\n\n截图收纳：复制、保存或置顶完成的图片会保留在本机（数量随屏幕宽度调整）。鼠标停在菜单栏或按 ⌃⌥T 展开，单击复制、双击预览、拖拽发送副本，右键可置顶、提取文字或翻译。超限移除最早的收纳副本；已另存的原图不受影响。微信运行时收纳条随 bro 退出，恢复后可继续使用。"];
     [alert addButtonWithTitle:@"关闭"]; [alert addButtonWithTitle:@"请求录屏权限"];
     [alert addButtonWithTitle:@"开始截图"].enabled = hasScreenPermission;
     self.helpAlert = alert;
@@ -518,11 +702,16 @@ static OSStatus HotkeyHandler(EventHandlerCallRef next, EventRef event, void *co
 }
 - (void)applicationWillTerminate:(NSNotification *)notification {
     self.shuttingDown = YES;
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+    [activeImageSavePanel cancel:nil];
+    [self dismissShelfTools];
+    [self.screenshotShelf invalidate];
     [self.lifecycleGuardTimer invalidate];
     self.lifecycleGuardTimer = nil;
     [self.recognitionProgressPanel close];
     self.recognitionProgressPanel = nil;
     TCSessionDestroy(_session); _session = NULL;
+    TCDiscardCaptureResult(self.activeWorkerPID);
     if (self.escapeKey) UnregisterEventHotKey(self.escapeKey);
     if (self.hotkey) UnregisterEventHotKey(self.hotkey);
     if (self.eventHandler) RemoveEventHandler(self.eventHandler);
@@ -552,14 +741,34 @@ int main(int argc, const char *argv[]) {
         }
         if (argc > 1 && (!strcmp(argv[1], "--verify-engine") || !strcmp(argv[1], "--diagnose"))) {
             NSError *error = nil; BOOL ok = TCVerifyEngine(&error);
-            NSDictionary *report = @{@"version":@"1003v1-candidate", @"fullPrivateABIValidated":@(ok), @"error":error.localizedDescription ?: @"", @"guiTested":@NO, @"appPermissionVerified":@NO, @"note":@"No NSApplication, capture, permission request or editor started."};
+            NSDictionary *report = @{@"version":@"1128v1-candidate", @"fullPrivateABIValidated":@(ok), @"error":error.localizedDescription ?: @"", @"guiTested":@NO, @"appPermissionVerified":@NO, @"note":@"No NSApplication, capture, permission request or editor started."};
             NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:NULL];
             puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String); return ok ? 0 : 1;
         }
         if (argc > 1) { fprintf(stderr, "Unknown mode; refusing GUI launch.\n"); return 64; }
+        // Guard against duplicate GUI instances racing on ⌘⌃A for the same app bundle.
+        NSString *appSupport = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *lockDir = appSupport ? [appSupport stringByAppendingPathComponent:@"local.yichen.TencentCapture"] : nil;
+        int uiLockFD = -1;
+        if (lockDir.length) {
+            (void)[NSFileManager.defaultManager createDirectoryAtPath:lockDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@(0700)} error:NULL];
+            NSString *bundlePath = NSBundle.mainBundle.bundleURL.URLByStandardizingPath.path ?: @"default";
+            uint64_t hash = 14695981039346656037ULL;
+            for (const unsigned char *p = (const unsigned char *)bundlePath.UTF8String; p && *p; p++) {
+                hash ^= *p; hash *= 1099511628211ULL;
+            }
+            NSString *lockPath = [lockDir stringByAppendingPathComponent:[NSString stringWithFormat:@".ui-%016llx.lock", (unsigned long long)hash]];
+            uiLockFD = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+            if (uiLockFD >= 0 && flock(uiLockFD, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
+                close(uiLockFD);
+                NSLog(@"single_instance_duplicate_exit=1");
+                return 0;
+            }
+        }
         [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         appDelegate = [CaptureApp new]; NSApp.delegate = appDelegate;
         [NSApp run];
+        if (uiLockFD >= 0) close(uiLockFD);
     }
     return 0;
 }

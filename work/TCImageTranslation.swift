@@ -12,6 +12,7 @@ private typealias ImageDone = @convention(c) (UnsafePointer<UInt8>?, Int, Int32)
     var units: [[String: Any]]?
     var recognizing = false
     let done: ImageDone
+    var returnTitle = "返回编辑"
     @Published var target = UserDefaults.standard.string(forKey: "ImageTranslationTarget") ?? "en"
     @Published var busy = false
     @Published var showOriginal = false
@@ -25,6 +26,9 @@ private typealias ImageDone = @convention(c) (UnsafePointer<UInt8>?, Int, Int32)
     var reusableConfiguration: TranslationSession.Configuration?
     var scheduledLanguagePair: String?
     var updateImage: ((Data) -> Void)?
+    private var didAutoFlipTarget = false
+    private var userSelectedTarget = false
+    private var suppressTargetChange = false
 
     init(original: Data, units: [[String: Any]]?, done: @escaping ImageDone) {
         self.original = original; self.units = units; self.done = done
@@ -62,17 +66,34 @@ private typealias ImageDone = @convention(c) (UnsafePointer<UInt8>?, Int, Int32)
             return
         }
         var grouped: [String: [[String: Any]]] = [:]
+        var hasLetters = false
         let fallback = language(units.compactMap { $0["text"] as? String }.joined(separator: "\n"))
         for unit in units {
             guard let text = unit["text"] as? String, let id = unit["id"] as? String else { continue }
             if text.rangeOfCharacter(from: .letters) == nil { translations[id] = text; continue }
+            hasLetters = true
             let detected = language(text)
             let source = detected == "auto" ? fallback : detected
             if sameLanguage(source) { translations[id] = text; continue }
             grouped[source, default: []].append(unit)
         }
-        groups = grouped.keys.sorted().map { Group(language: $0, units: grouped[$0]!) }
         if units.isEmpty { busy = false; message = "未识别到文字，请返回编辑后重新框选。"; return }
+        // If every detected text block already matches the saved default target on initial open,
+        // auto-flip once between Chinese and English so English screenshots translate to 中文 directly.
+        if grouped.isEmpty && hasLetters && !userSelectedTarget && !didAutoFlipTarget {
+            didAutoFlipTarget = true
+            suppressTargetChange = true
+            target = target.hasPrefix("zh") ? "en" : "zh-Hans"
+            suppressTargetChange = false
+            start()
+            return
+        }
+        groups = grouped.keys.sorted().map { Group(language: $0, units: grouped[$0]!) }
+        if groups.isEmpty {
+            busy = false
+            message = "截图文字已是当前目标语言，请切换其他目标语言。"
+            return
+        }
         scheduleNext()
     }
     func cancel() {
@@ -80,6 +101,8 @@ private typealias ImageDone = @convention(c) (UnsafePointer<UInt8>?, Int, Int32)
         message = "已取消翻译，可以重新选择语言。"
     }
     func targetChanged() {
+        guard !suppressTargetChange else { return }
+        userSelectedTarget = true
         cancel(); translated = nil; showOriginal = false; updateImage?(original)
         start()
     }
@@ -156,26 +179,26 @@ private struct ImageTranslationToolbar: View {
     @ObservedObject var model: ImageTranslationModel
     let width: CGFloat
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 Picker("译为", selection: $model.target) {
                     Text("英文").tag("en"); Text("简体中文").tag("zh-Hans")
                     Text("日文").tag("ja"); Text("韩文").tag("ko")
-                }.frame(width: 145)
+                }.frame(width: 140)
                 Button(model.busy ? "翻译中…" : "翻译") { model.start() }.disabled(model.busy)
-                if model.busy { Button("取消翻译") { model.cancel() } }
+                if model.busy { Button("取消") { model.cancel() } }
                 Toggle("原图", isOn: $model.showOriginal).toggleStyle(.switch).disabled(model.translated == nil)
                 Spacer(minLength: 0)
             }
             HStack(spacing: 8) {
                 Button("复制译图") { model.finish(1) }.disabled(model.busy || model.translated == nil)
                 Button("保存译图") { model.finish(2) }.disabled(model.busy || model.translated == nil)
-                Button("返回编辑") { model.finish(0) }
+                Button(model.returnTitle) { model.finish(0) }
                 Spacer(minLength: 0)
             }
-            Text(model.message).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+            Text(model.message).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail).help(model.message)
         }
-        .padding(10).frame(width: width, height: 116, alignment: .leading)
+        .padding(.horizontal, 10).padding(.vertical, 7).frame(width: width, height: 88, alignment: .leading)
         .background(.regularMaterial).clipShape(RoundedRectangle(cornerRadius: 10))
         .onAppear { model.start() }
         .onChange(of: model.target) { model.targetChanged() }
@@ -219,6 +242,7 @@ private struct ImageTranslationToolbar: View {
     let owner = Unmanaged<NSWindow>.fromOpaque(ownerPointer).takeUnretainedValue()
     guard let image = NSImage(data: data), width > 0, height > 0 else { done(nil, 0, 0); return }
     let model = ImageTranslationModel(original: data, units: units, done: done)
+    if owner.identifier?.rawValue == "BroShelfTranslation" { model.returnTitle = "关闭译图" }
     let imageFrame = NSRect(x: x, y: y, width: width, height: height)
     let screen = (owner.screen ?? NSScreen.main!).visibleFrame
     var toolbarFrame = NSRect.zero

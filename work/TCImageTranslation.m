@@ -150,7 +150,7 @@ static NSArray<NSDictionary *> *RecognizedRegions(NSData *data, BOOL mosaic, NSE
 NSArray<NSDictionary *> *TCImageTextRegions(NSData *data, NSError **error) { return RecognizedRegions(data, NO, error); }
 NSArray<NSDictionary *> *TCImageMosaicRegions(NSData *data, NSError **error) { return RecognizedRegions(data, YES, error); }
 NSRect TCImageTranslationPanelFrame(NSRect image, NSRect visible, NSRect *toolbar) {
-    CGFloat width = MIN(560, visible.size.width - 20), height = 116;
+    CGFloat width = MIN(540, visible.size.width - 20), height = 88;
     CGFloat x = MAX(NSMinX(visible) + 10, MIN(NSMinX(image), NSMaxX(visible) - width - 10));
     CGFloat sideY = MAX(NSMinY(visible), MIN(NSMaxY(image) - height, NSMaxY(visible) - height));
     NSRect choices[] = {NSMakeRect(x, NSMinY(image) - height - 4, width, height),
@@ -179,13 +179,14 @@ static NSRect RegionRect(NSDictionary *unit, NSSize size) {
     return NSMakeRect([unit[@"x"] doubleValue] * size.width, [unit[@"y"] doubleValue] * size.height,
                       [unit[@"width"] doubleValue] * size.width, [unit[@"height"] doubleValue] * size.height);
 }
-// Pick the most common border color, avoiding the foreground text inside the box.
+// Pick the most common border color, averaging the winning bucket so stray
+// anti-aliased pixels do not shift the fill color.
 static NSColor *BorderColor(CGContextRef bitmap, NSRect box) {
     const uint8_t *pixels = CGBitmapContextGetData(bitmap);
     NSInteger width = CGBitmapContextGetWidth(bitmap), height = CGBitmapContextGetHeight(bitmap);
     size_t rowBytes = CGBitmapContextGetBytesPerRow(bitmap);
     NSMutableDictionary<NSNumber *, NSNumber *> *counts = [NSMutableDictionary new];
-    NSMutableDictionary<NSNumber *, NSColor *> *colors = [NSMutableDictionary new];
+    NSMutableDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *sums = [NSMutableDictionary new];
     for (int side = 0; side < 4; side++) for (int i = 0; i < 24; i++) {
         CGFloat t = (i + 0.5) / 24;
         NSInteger x = lround(side < 2 ? NSMinX(box) + t * box.size.width : (side == 2 ? NSMinX(box) - 2 : NSMaxX(box) + 2));
@@ -196,27 +197,67 @@ static NSColor *BorderColor(CGContextRef bitmap, NSRect box) {
         if (!sample[3]) continue;
         // Sample the rendered bitmap's RGB values, so filling uses the same
         // color space. Converting through NSColor can brighten dark backgrounds.
-        NSColor *color = [NSColor colorWithDeviceRed:(double)sample[0] / sample[3]
-                          green:(double)sample[1] / sample[3] blue:(double)sample[2] / sample[3] alpha:1];
-        NSUInteger r = lround(color.redComponent * 255), g = lround(color.greenComponent * 255), b = lround(color.blueComponent * 255);
-        NSNumber *key = @(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
-        counts[key] = @([counts[key] unsignedIntegerValue] + 1); colors[key] = color;
+        double r = (double)sample[0] / sample[3];
+        double g = (double)sample[1] / sample[3];
+        double b = (double)sample[2] / sample[3];
+        NSUInteger ri = (NSUInteger)lround(r * 255), gi = (NSUInteger)lround(g * 255), bi = (NSUInteger)lround(b * 255);
+        NSNumber *key = @(((ri >> 4) << 8) | ((gi >> 4) << 4) | (bi >> 4));
+        counts[key] = @([counts[key] unsignedIntegerValue] + 1);
+        NSMutableArray<NSNumber *> *acc = sums[key];
+        if (!acc) { acc = [NSMutableArray arrayWithObjects:@0.0, @0.0, @0.0, nil]; sums[key] = acc; }
+        acc[0] = @(acc[0].doubleValue + r);
+        acc[1] = @(acc[1].doubleValue + g);
+        acc[2] = @(acc[2].doubleValue + b);
     }
     NSNumber *best = nil;
     for (NSNumber *key in counts) if (!best || counts[key].integerValue > counts[best].integerValue) best = key;
-    return best ? colors[best] : NSColor.whiteColor;
+    if (!best) return NSColor.whiteColor;
+    double n = counts[best].doubleValue;
+    NSMutableArray<NSNumber *> *acc = sums[best];
+    return [NSColor colorWithDeviceRed:acc[0].doubleValue / n
+                                 green:acc[1].doubleValue / n
+                                  blue:acc[2].doubleValue / n
+                                 alpha:1];
 }
-static CTFrameRef TranslationTextFrame(NSString *text, CGFloat fontSize, NSColor *foreground, NSRect layout) {
+static CTFrameRef TranslationTextFrame(NSString *text, CGFloat fontSize, NSColor *foreground,
+                                       NSRect layout, BOOL compact, BOOL charWrap) {
     NSFont *font = [NSFont systemFontOfSize:fontSize];
     CTFontRef ctFont = CTFontCreateWithName((__bridge CFStringRef)font.fontName, fontSize, NULL);
-    NSDictionary *attributes = @{(__bridge NSString *)kCTFontAttributeName:(__bridge id)ctFont,
-                    (__bridge NSString *)kCTForegroundColorAttributeName:(__bridge id)foreground.CGColor};
+    CTLineBreakMode breakMode = charWrap ? kCTLineBreakByCharWrapping : kCTLineBreakByWordWrapping;
+    CGFloat maxLineHeight = compact ? fontSize * 1.08 : 0;
+    CTParagraphStyleSetting settings[2] = {
+        {kCTParagraphStyleSpecifierLineBreakMode, sizeof(breakMode), &breakMode},
+        {kCTParagraphStyleSpecifierMaximumLineHeight, sizeof(maxLineHeight), &maxLineHeight},
+    };
+    CTParagraphStyleRef paragraph = CTParagraphStyleCreate(settings, compact ? 2 : 1);
+    NSDictionary *attributes = @{
+        (__bridge NSString *)kCTFontAttributeName: (__bridge id)ctFont,
+        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)foreground.CGColor,
+        (__bridge NSString *)kCTParagraphStyleAttributeName: (__bridge id)paragraph
+    };
     NSAttributedString *attributed = [[NSAttributedString alloc] initWithString:text attributes:attributes];
+    CFRelease(paragraph);
     CFRelease(ctFont);
     CTFramesetterRef setter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attributed);
-    CGPathRef path = CGPathCreateWithRect(NSRectToCGRect(NSInsetRect(layout, 1, 1)), NULL);
+    NSRect inset = (layout.size.width >= 16 && layout.size.height >= 16) ? NSInsetRect(layout, 1, 1) : layout;
+    CFRange fitRange = CFRangeMake(0, 0);
+    CGSize suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+        setter, CFRangeMake(0, 0), NULL, CGSizeMake(inset.size.width, CGFLOAT_MAX), &fitRange);
+    NSRect target = inset;
+    if (fitRange.length == (CFIndex)text.length && suggested.height > 0 && suggested.height < inset.size.height) {
+        CGFloat topDrop = floor((inset.size.height - suggested.height) * 0.5);
+        target = NSMakeRect(inset.origin.x, inset.origin.y, inset.size.width, inset.size.height - topDrop);
+    }
+    CGPathRef path = CGPathCreateWithRect(NSRectToCGRect(target), NULL);
     CTFrameRef frame = CTFramesetterCreateFrame(setter, CFRangeMake(0, 0), path, NULL);
-    CGPathRelease(path); CFRelease(setter);
+    CGPathRelease(path);
+    if (CTFrameGetVisibleStringRange(frame).length != (CFIndex)text.length && !NSEqualRects(target, inset)) {
+        CFRelease(frame);
+        CGPathRef fallbackPath = CGPathCreateWithRect(NSRectToCGRect(inset), NULL);
+        frame = CTFramesetterCreateFrame(setter, CFRangeMake(0, 0), fallbackPath, NULL);
+        CGPathRelease(fallbackPath);
+    }
+    CFRelease(setter);
     return frame;
 }
 NSData *TCRenderImageTranslations(NSData *data, NSArray<NSDictionary *> *regions,
@@ -247,16 +288,19 @@ NSData *TCRenderImageTranslations(NSData *data, NSArray<NSDictionary *> *regions
         // OCR only describes text. Adjacent space can contain graphics, so fit
         // every translation inside its source region rather than erasing it.
         NSRect layout = cover;
-        CGFloat fontSize = MAX(4, box.size.height * .85);
         CTFrameRef textFrame = NULL;
-        while (!textFrame && fontSize >= 4) {
-            textFrame = TranslationTextFrame(text, fontSize, foreground, layout);
-            // Use the very same layout engine for fitting and drawing. NSString
-            // measurement can otherwise accept text whose final wrapped line clips.
-            CFRange visible = CTFrameGetVisibleStringRange(textFrame);
-            if (visible.length == (CFIndex)text.length) break;
-            CFRelease(textFrame); textFrame = NULL;
-            fontSize -= .5;
+        for (int pass = 0; pass < 2 && !textFrame; pass++) {
+            BOOL compact = pass == 1;
+            CGFloat fontSize = MAX(4, box.size.height * (compact ? .72 : .85));
+            while (!textFrame && fontSize >= 4) {
+                textFrame = TranslationTextFrame(text, fontSize, foreground, layout, compact, compact);
+                // Use the very same layout engine for fitting and drawing. NSString
+                // measurement can otherwise accept text whose final wrapped line clips.
+                CFRange visible = CTFrameGetVisibleStringRange(textFrame);
+                if (visible.length == (CFIndex)text.length) break;
+                CFRelease(textFrame); textFrame = NULL;
+                fontSize -= .5;
+            }
         }
         if (!textFrame) {
             [NSGraphicsContext restoreGraphicsState]; CGContextRelease(bitmap);

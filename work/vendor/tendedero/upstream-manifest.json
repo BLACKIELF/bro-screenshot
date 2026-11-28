@@ -1,0 +1,58 @@
+{
+  "repository": "https://github.com/alejandrobujan/tendedero",
+  "commit": "ed0618a67cc59e0a8621b97bb5e32ab9af3b0b69",
+  "files": {
+    "CaptureFlight.swift": {
+      "upstreamSHA256": "5e22013fa6a2b2793ca09a4f8ded52b935611ddfe1a6f7c61eea2c2a67ab3b09",
+      "path": "Sources/Tendedero/CaptureFlight.swift"
+    },
+    "GrabArea.swift": {
+      "upstreamSHA256": "bd25914e447e87efb37285d9baf580d246ea414b545a533e725dece36dfdcbe6",
+      "path": "Sources/Tendedero/GrabArea.swift"
+    },
+    "HotKey.swift": {
+      "upstreamSHA256": "09a080da06ce808b1a69b84dff73a66ab1abd560e8c95476ad498ce033fe90be",
+      "path": "Sources/Tendedero/HotKey.swift"
+    },
+    "LICENSE": {
+      "upstreamSHA256": "7a1c1e644e9c6cf19afde4c3ca9e0952cbc9acb5d3a26954c69b6fa76eaa303b",
+      "path": "LICENSE"
+    },
+    "Line.swift": {
+      "upstreamSHA256": "16110a9b916bdbc9d630afe9f967b4074e3e2586c82ce08632da5fc70f2a907d",
+      "path": "Sources/Tendedero/Line.swift"
+    },
+    "LinePanel.swift": {
+      "upstreamSHA256": "5c5a1963f5117ce1bd47c27e5d184c18cad64018648daf86c063961636a971c4",
+      "path": "Sources/Tendedero/LinePanel.swift"
+    },
+    "LineView.swift": {
+      "upstreamSHA256": "f702c15ff669f38a514a776050726c2383d41ef61f213d2e8c5461f32c97f1d9",
+      "path": "Sources/Tendedero/LineView.swift"
+    },
+    "Localization.swift": {
+      "upstreamSHA256": "9ffbec9e4588c1442989b533d76f0590edd9a964f1e8d0475dd1c518ea5ed04d",
+      "path": "Sources/Tendedero/Localization.swift"
+    },
+    "Markup.swift": {
+      "upstreamSHA256": "844c378fc0d1b7b8bbd42b74c22e010cb81e8b717810c669493eeb8125b28e90",
+      "path": "Sources/Tendedero/Markup.swift"
+    },
+    "PeggedView.swift": {
+      "upstreamSHA256": "ff52cd24324d47182559db4d0cdc92194ea98c889f4daa2692c0e7a285b348c7",
+      "path": "Sources/Tendedero/PeggedView.swift"
+    },
+    "Resources/en.lproj/Localizable.strings": {
+      "upstreamSHA256": "094723532a9c747659f13f1ffca8fb0424fba3886a9507fc816c29589f9078cb",
+      "path": "Sources/Tendedero/Resources/en.lproj/Localizable.strings"
+    },
+    "Resources/es.lproj/Localizable.strings": {
+      "upstreamSHA256": "71fa6d38951bf6010f0f244b465b597d03f66ee9369f01d9f85cb10481683884",
+      "path": "Sources/Tendedero/Resources/es.lproj/Localizable.strings"
+    },
+    "Resources/zh-Hans.lproj/Localizable.strings": {
+      "upstreamSHA256": "6d046958fcc088f5d100a607d835dfe29ef710a7a9a17b63885dc2bc4344773f",
+      "path": "Sources/Tendedero/Resources/zh-Hans.lproj/Localizable.strings"
+    }
+  }
+}
